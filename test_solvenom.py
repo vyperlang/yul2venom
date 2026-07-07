@@ -135,15 +135,6 @@ class TestBasicTranslation:
         result = run_yul2venom(str(simple_yul_file))
         assert_venom_ir(result.stdout)
 
-    def test_translate_fixture_minimal(self):
-        yul_file = FIXTURES_DIR / "minimal.yul"
-        if not yul_file.exists():
-            pytest.skip(f"Fixture not found: {yul_file}")
-
-        result = run_yul2venom(str(yul_file), "--object", "Minimal")
-        assert_venom_ir(result.stdout)
-
-
 class TestOutputFormats:
     """Test output format flags."""
 

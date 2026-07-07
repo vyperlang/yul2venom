@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Execution-based validation framework for comparing Solidity and Yul-transpiled bytecode.
+Execution-based bytecode validation helpers.
 Uses pyrevm to execute bytecode and compare actual behavior rather than superficial properties.
 """
 

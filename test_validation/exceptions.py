@@ -8,7 +8,7 @@ class ValidationError(Exception):
 
 
 class CompilationError(ValidationError):
-    """Error during Solidity/Yul compilation."""
+    """Error during Yul translation."""
     pass
 
 

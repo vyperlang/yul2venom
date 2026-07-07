@@ -1,49 +1,70 @@
 #!/usr/bin/env python3
 """
-Tests for the SolVenom CLI (yul_to_venom/cli/solvenom.py).
+Tests for the Yul-to-Venom CLI (yul_to_venom/cli/solvenom.py).
 """
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
 
-# Repo root for path calculations
 REPO_ROOT = Path(__file__).parent
+FIXTURES_DIR = REPO_ROOT / "test_validation" / "fixtures" / "yul"
 
-# Test fixtures directory
-FIXTURES_DIR = REPO_ROOT / "test_validation" / "fixtures" / "solidity"
+
+def has_compatible_vyper():
+    try:
+        import yul_to_venom.cli.yul  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+pytestmark = pytest.mark.skipif(
+    not has_compatible_vyper(),
+    reason="compatible Vyper Venom modules are not available",
+)
 
 
 def get_vyper_path():
-    """Get the path to the Vyper repository."""
-    # Check env var first
-    vyper_path = os.environ.get("VYPER_PATH")
+    """Get the path to the Vyper repository, if a checkout is used."""
+    vyper_path = os.environ.get("VYPER_PATH") or os.environ.get("VYPER_REPO")
     if vyper_path and os.path.isdir(vyper_path):
         return vyper_path
-    # Fall back to sibling directory
+
+    local_path = REPO_ROOT / "vyper"
+    if local_path.is_dir():
+        return str(local_path)
+
     default_path = REPO_ROOT.parent / "vyper"
     if default_path.is_dir():
         return str(default_path)
+
+    if find_spec("vyper") is not None:
+        return None
+
     raise RuntimeError(
-        "Vyper path not found. Set VYPER_PATH env var or clone vyper to ../vyper"
+        "Vyper not found. Install vyper, set VYPER_PATH/VYPER_REPO, or clone vyper to ./vyper or ../vyper"
     )
 
 
-# Environment setup for running the CLI
 def get_cli_env():
     """Get environment variables for CLI invocation."""
     env = os.environ.copy()
-    env["PYTHONPATH"] = f"{get_vyper_path()}:."
+    vyper_path = get_vyper_path()
+    if vyper_path is not None:
+        env["PYTHONPATH"] = f"{vyper_path}:."
     return env
 
 
-def run_solvenom(*args, check=True, **kwargs):
-    """Run solvenom CLI with given arguments."""
+def run_yul2venom(*args, check=True, **kwargs):
+    """Run the Yul-to-Venom CLI with given arguments."""
     cmd = [sys.executable, "-m", "yul_to_venom.cli.solvenom", *args]
     result = subprocess.run(
         cmd,
@@ -59,20 +80,28 @@ def run_solvenom(*args, check=True, **kwargs):
     return result
 
 
-@pytest.fixture
-def simple_contract():
-    """Create a simple Solidity contract in a temp file."""
-    code = """
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.0;
+def run_venom(ir: str):
+    """Compile Venom IR with the Vyper venom CLI."""
+    return subprocess.run(
+        ["venom", "--stdin"],
+        input=ir,
+        capture_output=True,
+        text=True,
+    )
 
-contract Simple {
-    uint256 public value = 42;
+
+@pytest.fixture
+def simple_yul_file():
+    """Create a simple Yul object in a temp file."""
+    code = """
+object "Simple" {
+    code {
+        mstore(0, 42)
+        return(0, 32)
+    }
 }
 """
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".sol", delete=False
-    ) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yul", delete=False) as f:
         f.write(code)
         f.flush()
         yield Path(f.name)
@@ -80,122 +109,117 @@ contract Simple {
 
 
 @pytest.fixture
-def multi_contract():
-    """Create a Solidity file with multiple contracts."""
+def multi_object_yul_file():
+    """Create a Yul file with multiple top-level objects."""
     code = """
-// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.0;
-
-contract First {
-    uint256 public x = 1;
+object "First" {
+    code {
+        mstore(0, 1)
+        return(0, 32)
+    }
 }
 
-contract Second {
-    uint256 public y = 2;
+object "Second" {
+    code {
+        mstore(0, 2)
+        return(0, 32)
+    }
 }
 """
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".sol", delete=False
-    ) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yul", delete=False) as f:
         f.write(code)
         f.flush()
         yield Path(f.name)
     os.unlink(f.name)
 
 
-class TestBasicCompilation:
-    """Test basic compilation functionality."""
+def assert_venom_ir(output: str):
+    assert "function" in output.lower()
+    assert "__global" in output or "mstore" in output
+    assert not output.strip().startswith("0x")
 
-    def test_compile_simple_contract(self, simple_contract):
-        """Test compiling a simple contract produces bytecode."""
-        result = run_solvenom(str(simple_contract))
-        bytecode = result.stdout.strip()
 
-        # Should output hex bytecode
-        assert bytecode.startswith("0x")
-        assert len(bytecode) > 10  # Non-trivial bytecode
+@pytest.mark.skipif(shutil.which("venom") is None, reason="venom CLI is not available")
+class TestVenomCliCompatibility:
+    """Test that emitted Venom IR can be consumed by Vyper's venom CLI."""
 
-    def test_compile_fixture_minimal(self):
-        """Test compiling the Minimal.sol fixture."""
-        sol_file = FIXTURES_DIR / "Minimal.sol"
-        if not sol_file.exists():
-            pytest.skip(f"Fixture not found: {sol_file}")
+    def test_simple_output_compiles_with_venom(self, simple_yul_file):
+        result = run_yul2venom(str(simple_yul_file))
+        compiled = run_venom(result.stdout)
 
-        result = run_solvenom(str(sol_file))
-        bytecode = result.stdout.strip()
+        assert compiled.returncode == 0, compiled.stderr
+        assert compiled.stdout.strip().startswith("0x")
 
-        assert bytecode.startswith("0x")
-        assert len(bytecode) > 10
+    def test_byte_builtin_lowers_to_compilable_venom(self):
+        code = """
+object "ByteBuiltin" {
+    code {
+        let word := calldataload(0)
+        mstore(0, byte(1, word))
+        return(0, 32)
+    }
+}
+"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yul", delete=False) as f:
+            f.write(code)
+            f.flush()
+            temp_path = f.name
 
+        try:
+            result = run_yul2venom(temp_path)
+            compiled = run_venom(result.stdout)
+        finally:
+            os.unlink(temp_path)
+
+        assert compiled.returncode == 0, compiled.stderr
+        assert compiled.stdout.strip().startswith("0x")
+
+
+class TestBasicTranslation:
+    """Test basic Yul to Venom translation."""
+
+    def test_translate_simple_yul(self, simple_yul_file):
+        result = run_yul2venom(str(simple_yul_file))
+        assert_venom_ir(result.stdout)
 
 class TestOutputFormats:
-    """Test different output format flags."""
+    """Test output format flags."""
 
-    def test_venom_flag_outputs_ir(self, simple_contract):
-        """Test --venom flag outputs Venom IR."""
-        result = run_solvenom(str(simple_contract), "--venom")
-        output = result.stdout
+    def test_json_flag_outputs_json(self, simple_yul_file):
+        result = run_yul2venom(str(simple_yul_file), "--json")
 
-        # Venom IR should contain function definitions and basic blocks
-        assert "function" in output.lower() or "entry" in output.lower()
-        # Should NOT be hex bytecode
-        assert not output.strip().startswith("0x")
-
-    def test_asm_flag_outputs_assembly(self, simple_contract):
-        """Test --asm flag outputs assembly."""
-        result = run_solvenom(str(simple_contract), "--asm")
-        output = result.stdout
-
-        # Assembly should contain EVM opcodes
-        # Common opcodes in any contract
-        assert any(
-            op in output.upper()
-            for op in ["PUSH", "MSTORE", "RETURN", "STOP", "JUMPDEST"]
-        )
-        # Should NOT be hex bytecode
-        assert not output.strip().startswith("0x")
-
-    def test_json_flag_outputs_json(self, simple_contract):
-        """Test --json flag outputs valid JSON with expected fields."""
-        result = run_solvenom(str(simple_contract), "--json")
-        output = result.stdout
-
-        data = json.loads(output)
-        assert "contractName" in data
-        assert "bytecode" in data
-        assert "abi" in data
-        assert data["bytecode"].startswith("0x")
-
-    def test_abi_flag_outputs_abi(self, simple_contract):
-        """Test --abi flag outputs ABI JSON."""
-        result = run_solvenom(str(simple_contract), "--abi")
-        output = result.stdout
-
-        abi = json.loads(output)
-        assert isinstance(abi, list)
-        # Simple contract has a public state variable -> getter function
-        assert len(abi) > 0
+        data = json.loads(result.stdout)
+        assert data["objectName"] == "Simple"
+        assert data["sourcePath"] == str(simple_yul_file)
+        assert_venom_ir(data["venomIR"])
+        assert set(data) == {"objectName", "sourcePath", "venomIR"}
 
 
-class TestContractSelection:
-    """Test --contract flag for selecting specific contracts."""
+class TestObjectSelection:
+    """Test --object flag for selecting specific Yul objects."""
 
-    def test_select_specific_contract(self, multi_contract):
-        """Test --contract flag selects the specified contract."""
-        # Compile First contract
-        result1 = run_solvenom(str(multi_contract), "--contract", "First", "--json")
+    def test_select_specific_object(self, multi_object_yul_file):
+        result1 = run_yul2venom(str(multi_object_yul_file), "--object", "First", "--json")
         data1 = json.loads(result1.stdout)
-        assert data1["contractName"] == "First"
+        assert data1["objectName"] == "First"
 
-        # Compile Second contract
-        result2 = run_solvenom(str(multi_contract), "--contract", "Second", "--json")
+        result2 = run_yul2venom(str(multi_object_yul_file), "--object", "Second", "--json")
         data2 = json.loads(result2.stdout)
-        assert data2["contractName"] == "Second"
+        assert data2["objectName"] == "Second"
 
-    def test_nonexistent_contract_fails(self, multi_contract):
-        """Test --contract with non-existent name fails."""
-        result = run_solvenom(
-            str(multi_contract), "--contract", "NonExistent", check=False
+    def test_contract_alias_selects_object(self, multi_object_yul_file):
+        result = run_yul2venom(str(multi_object_yul_file), "--contract", "First", "--json")
+        data = json.loads(result.stdout)
+        assert data["objectName"] == "First"
+
+    def test_multi_object_without_selector_fails(self, multi_object_yul_file):
+        result = run_yul2venom(str(multi_object_yul_file), check=False)
+        assert result.returncode != 0
+        assert "multiple yul objects" in result.stderr.lower()
+
+    def test_nonexistent_object_fails(self, multi_object_yul_file):
+        result = run_yul2venom(
+            str(multi_object_yul_file), "--object", "NonExistent", check=False
         )
         assert result.returncode != 0
         assert "not found" in result.stderr.lower()
@@ -205,94 +229,59 @@ class TestErrorHandling:
     """Test error handling for various failure cases."""
 
     def test_nonexistent_file(self):
-        """Test error for non-existent file."""
-        result = run_solvenom("/nonexistent/path/to/file.sol", check=False)
+        result = run_yul2venom("/nonexistent/path/to/file.yul", check=False)
         assert result.returncode != 0
         assert "not found" in result.stderr.lower() or "error" in result.stderr.lower()
 
-    def test_invalid_solidity_syntax(self):
-        """Test error for invalid Solidity syntax."""
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".sol", delete=False
-        ) as f:
-            f.write("this is not valid solidity code")
+    def test_invalid_yul_syntax(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yul", delete=False) as f:
+            f.write("this is not valid yul code")
             f.flush()
             temp_path = f.name
 
         try:
-            result = run_solvenom(temp_path, check=False)
+            result = run_yul2venom(temp_path, check=False)
             assert result.returncode != 0
         finally:
             os.unlink(temp_path)
 
 
 class TestCompileAllFlag:
-    """Test --all flag for compiling multiple contracts."""
+    """Test --all flag for translating multiple objects."""
 
-    def test_compile_all_contracts(self, multi_contract):
-        """Test --all flag compiles all contracts in file."""
-        result = run_solvenom(str(multi_contract), "--all")
+    def test_translate_all_objects(self, multi_object_yul_file):
+        result = run_yul2venom(str(multi_object_yul_file), "--all")
         output = result.stdout
 
-        # Should contain output for both contracts
-        assert "First" in output or "Second" in output
+        assert "# === Object: First ===" in output
+        assert "# === Object: Second ===" in output
+        assert_venom_ir(output)
 
-    def test_compile_all_json(self, multi_contract):
-        """Test --all with --json outputs all contracts."""
-        result = run_solvenom(str(multi_contract), "--all", "--json")
+    def test_translate_all_json(self, multi_object_yul_file):
+        result = run_yul2venom(str(multi_object_yul_file), "--all", "--json")
         data = json.loads(result.stdout)
 
-        assert "contracts" in data
-        # Both contracts should be present
-        assert "First" in data["contracts"] or "Second" in data["contracts"]
-
-
-class TestOptimizationFlags:
-    """Test optimization-related flags."""
-
-    def test_no_optimize_flag(self, simple_contract):
-        """Test --no-optimize flag works without crashing."""
-        result = run_solvenom(str(simple_contract), "--no-optimize")
-        bytecode = result.stdout.strip()
-
-        # Should still produce valid bytecode
-        assert bytecode.startswith("0x")
-        assert len(bytecode) > 10
-
-
-class TestEvmVersionFlag:
-    """Test EVM version selection."""
-
-    def test_evm_version_flag(self, simple_contract):
-        """Test --evm-version shanghai works."""
-        result = run_solvenom(str(simple_contract), "--evm-version", "shanghai")
-        bytecode = result.stdout.strip()
-
-        assert bytecode.startswith("0x")
-        assert len(bytecode) > 10
+        assert "objects" in data
+        assert "First" in data["objects"]
+        assert "Second" in data["objects"]
+        assert_venom_ir(data["objects"]["First"]["venomIR"])
 
 
 class TestOutputFile:
     """Test output to file."""
 
-    def test_output_to_file(self, simple_contract):
-        """Test -o flag writes to file instead of stdout."""
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".txt", delete=False
-        ) as f:
+    def test_output_to_file(self, simple_yul_file):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".venom", delete=False) as f:
             output_path = f.name
 
         try:
-            result = run_solvenom(str(simple_contract), "-o", output_path)
+            result = run_yul2venom(str(simple_yul_file), "-o", output_path)
 
-            # stdout should be empty or minimal
-            assert result.stdout.strip() == "" or "0x" not in result.stdout
+            assert result.stdout.strip() == ""
 
-            # File should contain bytecode
             with open(output_path) as f:
                 content = f.read().strip()
-            assert content.startswith("0x")
-            assert len(content) > 10
+            assert_venom_ir(content)
         finally:
             if os.path.exists(output_path):
                 os.unlink(output_path)
@@ -301,24 +290,19 @@ class TestOutputFile:
 class TestVerboseFlag:
     """Test verbose output."""
 
-    def test_verbose_flag(self, simple_contract):
-        """Test -v flag outputs additional info to stderr."""
-        result = run_solvenom(str(simple_contract), "-v")
+    def test_verbose_flag(self, simple_yul_file):
+        result = run_yul2venom(str(simple_yul_file), "-v")
 
-        # Should still produce bytecode on stdout
-        assert result.stdout.strip().startswith("0x")
-
-        # stderr should have verbose output
-        assert len(result.stderr) > 0
+        assert_venom_ir(result.stdout)
+        assert "Translated:" in result.stderr
 
 
-class TestContractAndAllConflict:
-    """Test mutual exclusivity of --contract and --all."""
+class TestObjectAndAllConflict:
+    """Test mutual exclusivity of --object and --all."""
 
-    def test_contract_and_all_conflict(self, multi_contract):
-        """Test that --contract and --all together errors."""
-        result = run_solvenom(
-            str(multi_contract), "--contract", "First", "--all", check=False
+    def test_object_and_all_conflict(self, multi_object_yul_file):
+        result = run_yul2venom(
+            str(multi_object_yul_file), "--object", "First", "--all", check=False
         )
         assert result.returncode != 0
 
@@ -326,22 +310,17 @@ class TestContractAndAllConflict:
 class TestLibraryFlag:
     """Test library linking flags."""
 
-    def test_library_flag(self, simple_contract):
-        """Test --library flag is accepted."""
-        # Use a simple contract that doesn't need the library
-        result = run_solvenom(
-            str(simple_contract),
+    def test_library_flag_is_accepted_without_references(self, simple_yul_file):
+        result = run_yul2venom(
+            str(simple_yul_file),
             "--library",
             "Math=0x1234567890123456789012345678901234567890",
         )
-        bytecode = result.stdout.strip()
 
-        assert bytecode.startswith("0x")
-        assert len(bytecode) > 10
+        assert_venom_ir(result.stdout)
 
-    def test_library_invalid_format(self, simple_contract):
-        """Test --library with invalid format (missing =) errors."""
-        result = run_solvenom(
-            str(simple_contract), "--library", "InvalidFormat", check=False
+    def test_library_invalid_format(self, simple_yul_file):
+        result = run_yul2venom(
+            str(simple_yul_file), "--library", "InvalidFormat", check=False
         )
         assert result.returncode != 0

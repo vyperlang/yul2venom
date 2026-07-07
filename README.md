@@ -1,189 +1,100 @@
-# SolVenom
+# Yul2Venom
 
-Solidity to EVM bytecode compiler via Venom IR. Compiles Solidity source code through an alternative compilation pipeline: Solidity → Yul → Venom IR → EVM bytecode.
+Yul to Vyper Venom IR translator.
+
+This project takes Yul source as input and emits Venom IR. It does not invoke
+`solc`, and it does not compile Venom IR to EVM bytecode. If bytecode is needed,
+pipe or write the generated Venom IR into a compatible Vyper Venom compiler
+entrypoint.
+
+```text
+Yul -> Venom IR
+```
 
 ## Requirements
 
 - Python 3.11+
-- [solc](https://docs.soliditylang.org/en/latest/installing-solidity.html) (Solidity compiler)
-- [Vyper repository](https://github.com/vyperlang/vyper) (for Venom IR infrastructure)
+- Vyper Venom IR Python modules, either installed as a package or available from
+  a local Vyper checkout
 
 ## Installation
 
 ```bash
-# Clone the repository
-git clone https://github.com/yourorg/yul-to-venom.git
-cd yul-to-venom
+git clone https://github.com/yourorg/yul2venom.git
+cd yul2venom
 
-# Clone Vyper (required for Venom IR)
-git clone https://github.com/vyperlang/vyper.git ../vyper
-
-# Create virtual environment
 python -m venv .venv
 source .venv/bin/activate
 
-# Install dependencies
 pip install -r requirements.txt
-
-# Install Vyper dependencies
-pip install -r ../vyper/requirements.txt
 ```
+
+If Vyper is not installed in the active environment, clone a compatible Vyper
+checkout next to this repository or pass it explicitly with `--vyper-path`.
 
 ## Quick Start
 
 ```bash
 source .venv/bin/activate
 
-# Compile a Solidity file to bytecode
-PYTHONPATH=../vyper:. python -m yul_to_venom.cli.solvenom MyContract.sol
+# Translate a single-object Yul file to Venom IR.
+python -m yul_to_venom.cli.solvenom MyContract.yul
 
-# Output Venom IR instead of bytecode
-PYTHONPATH=../vyper:. python -m yul_to_venom.cli.solvenom MyContract.sol --venom
+# Translate a specific top-level object.
+python -m yul_to_venom.cli.solvenom MyContract.yul --object Token
 
-# Output assembly
-PYTHONPATH=../vyper:. python -m yul_to_venom.cli.solvenom MyContract.sol --asm
+# Write Venom IR to a file.
+python -m yul_to_venom.cli.solvenom MyContract.yul -o MyContract.venom
 ```
 
 ## Usage
 
+```text
+python -m yul_to_venom.cli.solvenom <yul_file> [options]
 ```
-python -m yul_to_venom.cli.solvenom <solidity_file> [options]
-```
 
-### Output Formats
-
-| Flag | Output |
-|------|--------|
-| (default) | Bytecode as hex string |
-| `--venom` | Venom IR |
-| `--asm` | EVM assembly |
-| `--json` | JSON with bytecode, ABI, IR, and assembly |
-| `--abi` | ABI only (JSON array) |
-
-### Contract Selection
+### Options
 
 | Flag | Description |
 |------|-------------|
-| `--contract NAME` | Compile specific contract by name |
-| `--all` | Compile all contracts in the file |
-
-### Import Resolution
-
-| Flag | Description |
-|------|-------------|
-| `--base-path PATH` | Root directory for import resolution |
-| `-I PATH` | Additional include directory (can repeat) |
-| `-r MAPPING` | Import remapping, e.g. `@openzeppelin/=lib/openzeppelin/` |
-
-Remappings are auto-loaded from `remappings.txt` if present in the base path or input file directory.
-
-### Other Options
-
-| Flag | Description |
-|------|-------------|
+| `--object NAME` | Translate a specific top-level Yul object |
+| `--all` | Translate all top-level Yul objects in the file |
+| `--json` | Output JSON with Venom IR |
 | `-o FILE` | Write output to file instead of stdout |
-| `-l NAME=ADDR` | Link library at address (can repeat) |
-| `--no-optimize` | Disable optimization |
-| `--evm-version VER` | Target EVM version (default: cancun) |
-| `--solc PATH` | Path to solc binary |
+| `-l IDENTIFIER=ADDR` | Resolve a `linkersymbol` identifier to an address, can repeat |
 | `--vyper-path PATH` | Path to Vyper repository |
 | `-v` | Verbose output |
 
-## Examples
+Single-object Yul files do not need `--object`. Multi-object files require
+`--object` unless `--all` is used.
 
-### Basic Compilation
+The legacy `--contract` alias is accepted as a synonym for `--object`.
 
-```bash
-# Compile and output bytecode
-python -m yul_to_venom.cli.solvenom contracts/Token.sol
+## JSON Output
 
-# Compile specific contract from multi-contract file
-python -m yul_to_venom.cli.solvenom contracts/Token.sol --contract ERC20
-
-# Save bytecode to file
-python -m yul_to_venom.cli.solvenom contracts/Token.sol -o Token.bin
-```
-
-### With OpenZeppelin Imports
-
-```bash
-# Using base-path for node_modules resolution
-python -m yul_to_venom.cli.solvenom src/MyToken.sol --base-path .
-
-# Using explicit remapping
-python -m yul_to_venom.cli.solvenom src/MyToken.sol \
-  -r "@openzeppelin/=node_modules/@openzeppelin/"
-```
-
-### Using remappings.txt
-
-Create a `remappings.txt` file:
-```
-@openzeppelin/=node_modules/@openzeppelin/
-@chainlink/=node_modules/@chainlink/
-```
-
-Then compile (remappings are auto-detected):
-```bash
-python -m yul_to_venom.cli.solvenom src/MyToken.sol --base-path .
-```
-
-### Library Linking
-
-```bash
-python -m yul_to_venom.cli.solvenom contracts/MyContract.sol \
-  -l SafeMath=0x1234567890abcdef1234567890abcdef12345678
-```
-
-### JSON Output
-
-```bash
-# Get full compilation output as JSON
-python -m yul_to_venom.cli.solvenom contracts/Token.sol --json
-
-# Compile all contracts to JSON
-python -m yul_to_venom.cli.solvenom contracts/Token.sol --all --json
-```
-
-JSON output includes:
 ```json
 {
-  "contractName": "Token",
-  "fullyQualifiedName": "contracts/Token.sol:Token",
-  "bytecode": "0x608060...",
-  "abi": [...],
-  "venomIR": "...",
-  "assembly": "..."
+  "objectName": "Token",
+  "sourcePath": "contracts/Token.yul",
+  "venomIR": "function __global { ... }"
 }
 ```
 
-## How It Works
+## Compiling Venom IR
 
-SolVenom uses an alternative compilation pipeline:
+Some Vyper branches expose a Venom IR compiler entrypoint:
 
-1. **Solidity → Yul**: Uses `solc` to compile Solidity to Yul IR
-2. **Yul → Venom IR**: Translates Yul AST to Vyper's Venom IR
-3. **Venom IR → Bytecode**: Uses Vyper's backend for optimization and code generation
+```bash
+python -m vyper.cli.venom_main MyContract.venom
+```
 
-This approach leverages Vyper's Venom IR optimizer, which can produce different (sometimes smaller) bytecode compared to solc's native output.
+That step is intentionally outside this project.
 
 ## Testing
 
 ```bash
-# Run all tests
-python -m pytest
-
-# Run SolVenom CLI tests
 python -m pytest test_solvenom.py -v
 ```
-
-## Supported EVM Versions
-
-- `cancun` (default)
-- `shanghai`
-- `paris`
-- `london`
-- And other versions supported by both solc and Vyper
 
 ## License
 

@@ -6,8 +6,7 @@ from dataclasses import dataclass
 SEPARATOR_WIDTH = 60
 SEPARATOR = "=" * SEPARATOR_WIDTH
 
-# Compilation
-SOLC_OPTIMIZATION_RUNS = 200
+# Translation
 YUL_OUTPUT_SUBDIR = "yul"
 
 # Execution
@@ -30,9 +29,5 @@ class Phase:
         return f"[{self.step}/{self.total}] {self.description}"
 
 
-# Compilation phases (for progress display)
-PHASE_SOLIDITY_TO_YUL = Phase(1, 5, "Compiling Solidity to Yul")
-PHASE_SOLIDITY_TO_BYTECODE = Phase(2, 5, "Compiling Solidity to bytecode (reference)")
-PHASE_YUL_TO_VENOM = Phase(3, 5, "Transpiling Yul to Venom IR")
-PHASE_BYTECODE_GENERATION = Phase(4, 5, "Generating bytecode from Venom")
-PHASE_EXECUTION_VALIDATION = Phase(5, 5, "Validating bytecode through execution")
+# Translation phases (for progress display)
+PHASE_YUL_TO_VENOM = Phase(1, 1, "Translating Yul to Venom IR")

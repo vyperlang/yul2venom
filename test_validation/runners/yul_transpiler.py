@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from importlib.util import find_spec
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -280,11 +281,12 @@ class YulTranspiler:
                 resolved_path = candidate.resolve()
                 break
 
-        if resolved_path is None:
+        if resolved_path is None and find_spec("vyper") is None:
             tried = ", ".join(str(path) for path in candidate_paths if path)
             raise ValueError(
                 f"Unable to locate Vyper repository. Tried: {tried or '<none>'}. "
-                "Specify the path explicitly via YulTranspiler(vyper_path=...) or set VYPER_REPO."
+                "Specify the path explicitly via YulTranspiler(vyper_path=...), set VYPER_REPO, "
+                "or install the vyper Python package."
             )
 
         self.vyper_path = resolved_path
@@ -350,7 +352,7 @@ class YulTranspiler:
             run_passes=False,
             allow_unresolved=True,
         )
-        return str(ctx)
+        return yul_module.format_venom_ir(ctx)
     
     def compile_yul_to_assembly(
         self,
@@ -507,7 +509,8 @@ class YulTranspiler:
             cmd.append("--asm")
         
         env = os.environ.copy()
-        env["PYTHONPATH"] = f"{self.vyper_path}:."
+        if self.vyper_path is not None:
+            env["PYTHONPATH"] = f"{self.vyper_path}:."
 
         if link_libraries:
             for identifier, value in link_libraries.items():

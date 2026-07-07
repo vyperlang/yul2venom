@@ -5,18 +5,8 @@ Pytest configuration and fixtures for Yul-to-Venom validation tests.
 import pytest
 from pathlib import Path
 
-from test_validation.runners.solc_compiler import SolcCompiler
 from test_validation.runners.yul_transpiler import YulTranspiler
 from test_validation.validators.execution_validator import ExecutionValidator
-
-
-@pytest.fixture(scope="session")
-def solc_compiler():
-    """Provide SolcCompiler instance."""
-    try:
-        return SolcCompiler()
-    except RuntimeError as e:
-        pytest.skip(f"solc not available: {e}")
 
 
 @pytest.fixture(scope="session")
@@ -51,9 +41,9 @@ def simple_yul():
 
 
 @pytest.fixture
-def simple_solidity(fixtures_dir):
-    """Provide path to simple Solidity contract."""
-    sol_file = fixtures_dir / "solidity" / "SimpleStorage.sol"
-    if not sol_file.exists():
-        pytest.skip(f"Solidity fixture not found: {sol_file}")
-    return sol_file
+def simple_yul_file(fixtures_dir):
+    """Provide path to simple Yul fixture."""
+    yul_file = fixtures_dir / "yul" / "simple_storage.yul"
+    if not yul_file.exists():
+        pytest.skip(f"Yul fixture not found: {yul_file}")
+    return yul_file

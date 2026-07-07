@@ -55,6 +55,23 @@ def inject_embedded_bytecode(
 
     return asm
 
+
+def format_venom_ir(ctx: IRContext) -> str:
+    """Format a Venom context as self-contained textual IR."""
+    output = str(ctx)
+    embedded_bytecode = getattr(ctx, "embedded_bytecode", None)
+    if not embedded_bytecode:
+        return output
+
+    data_lines = ["data readonly {"]
+    for label_name, bytecode in embedded_bytecode.items():
+        data_lines.append(f"  dbsection {IRLabel(label_name)}:")
+        data_lines.append(f'    db x"{bytecode.hex()}"')
+    data_lines.append("}")
+
+    return output.rstrip() + "\n\n" + "\n".join(data_lines) + "\n"
+
+
 def _parse_link_library_args(
     parser: argparse.ArgumentParser, entries: list[str] | None
 ) -> dict[str, int]:
@@ -675,6 +692,58 @@ class YulToVenom:
         self.free_memory_base: int | None = None
         self.immutable_storage_slots: dict[str, IRLiteral] = {}
 
+    @staticmethod
+    def _memory_operand_indices(opcode: str, operand_count: int) -> tuple[int, ...]:
+        """Return Venom operand indices that are interpreted as memory offsets."""
+        indices: tuple[int, ...]
+        if opcode == "mstore":
+            indices = (1,)
+        elif opcode in {"mload", "iload"}:
+            indices = (0,)
+        elif opcode in {"mcopy"}:
+            indices = (1, 2)
+        elif opcode in {"calldatacopy", "codecopy", "dloadbytes", "returndatacopy"}:
+            indices = (2,)
+        elif opcode == "extcodecopy":
+            indices = (2,)
+        elif opcode in {"return", "revert", "sha3"}:
+            indices = (1,)
+        elif opcode == "log":
+            # log operands are [topic_count, topics..., size, offset].
+            indices = (operand_count - 1,)
+        elif opcode == "call":
+            indices = (1, 3)
+        elif opcode in {"delegatecall", "staticcall"}:
+            indices = (1, 3)
+        elif opcode == "create":
+            indices = (1,)
+        elif opcode == "create2":
+            indices = (2,)
+        else:
+            indices = ()
+
+        return tuple(index for index in indices if 0 <= index < operand_count)
+
+    def _materialize_literal_memory_operands(
+        self,
+        opcode: str,
+        operands: list,
+        bb: IRBasicBlock,
+    ) -> list:
+        """Assign literal memory offsets to temporaries before memory-effect ops."""
+        if not operands:
+            return operands
+
+        rewritten = list(operands)
+        for index in self._memory_operand_indices(opcode, len(rewritten)):
+            operand = rewritten[index]
+            if isinstance(operand, IRLiteral):
+                temp = self.ctx.get_next_variable()
+                bb.append_instruction("assign", operand, ret=temp)
+                rewritten[index] = temp
+
+        return rewritten
+
     def _immutable_label_for(self, object_name: str | None = None) -> str:
         """Return the label name used for immutable data of the given object."""
         if object_name is None:
@@ -934,7 +1003,10 @@ class YulToVenom:
         revert_label = IRLabel("revert")
         revert_bb = IRBasicBlock(revert_label, fn)
         revert_bb.is_pinned = True  # Make sure this block gets emitted
-        revert_bb.append_instruction("revert", IRLiteral(0), IRLiteral(0))
+        operands = self._materialize_literal_memory_operands(
+            "revert", [IRLiteral(0), IRLiteral(0)], revert_bb
+        )
+        revert_bb.append_instruction("revert", *operands)
         fn.append_basic_block(revert_bb)
 
     def _compile_function(self, fdef: FunctionDef) -> IRFunction:
@@ -949,7 +1021,7 @@ class YulToVenom:
             var = IRVariable(pname)
             bb.append_instruction("param", ret=var)
 
-        self.return_pc = bb.append_instruction("param")
+        self.return_pc = bb.append_instruction("retpc_param")
         self.return_pc.annotation = "return_pc"
 
         self.function = fn
@@ -989,7 +1061,7 @@ class YulToVenom:
             func_bb.append_instruction("param", ret=var)
         
         # Get return address
-        self.return_pc = func_bb.append_instruction("param")
+        self.return_pc = func_bb.append_instruction("retpc_param")
         self.return_pc.annotation = "return_pc"
         
         # Compile function body
@@ -1464,13 +1536,25 @@ class YulToVenom:
                 opcode = expr.name
                 if opcode.startswith("log"):
                     topic_count = int(opcode[3:])
-                    return bb.append_instruction(
-                        "log", topic_count, *self._flatten_operands(args)
+                    operands = [topic_count, *self._flatten_operands(args)]
+                    operands = self._materialize_literal_memory_operands(
+                        "log", operands, bb
                     )
+                    return bb.append_instruction("log", *operands)
 
                 if opcode == "keccak256":
                     # vyper calls it sha3 internally
                     opcode = "sha3"
+
+                if opcode == "byte":
+                    if len(compiled_args_forward) != 2:
+                        raise ValueError(f"byte expects 2 arguments, got {len(compiled_args_forward)}")
+
+                    index, value = compiled_args_forward
+                    shift = bb.append_instruction("mul", IRLiteral(8), index)
+                    shift = bb.append_instruction("sub", shift, IRLiteral(248))
+                    shifted = bb.append_instruction("shr", value, shift)
+                    return bb.append_instruction("and", IRLiteral(0xFF), shifted)
 
                 if opcode == "datacopy":
                     # Yul's datacopy copies from the code section to memory
@@ -1481,7 +1565,9 @@ class YulToVenom:
                     # call this 'reserve' (or reuse alloc)
                     opcode = "assign"
 
-                result = bb.append_instruction(opcode, *self._flatten_operands(args))
+                operands = self._flatten_operands(args)
+                operands = self._materialize_literal_memory_operands(opcode, operands, bb)
+                result = bb.append_instruction(opcode, *operands)
 
                 return result
 

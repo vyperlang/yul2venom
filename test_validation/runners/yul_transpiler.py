@@ -352,7 +352,7 @@ class YulTranspiler:
             run_passes=False,
             allow_unresolved=True,
         )
-        return str(ctx)
+        return yul_module.format_venom_ir(ctx)
     
     def compile_yul_to_assembly(
         self,

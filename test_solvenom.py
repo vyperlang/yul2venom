@@ -5,6 +5,7 @@ Tests for the Yul-to-Venom CLI (yul_to_venom/cli/solvenom.py).
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,16 @@ def run_yul2venom(*args, check=True, **kwargs):
     return result
 
 
+def run_venom(ir: str):
+    """Compile Venom IR with the Vyper venom CLI."""
+    return subprocess.run(
+        ["venom", "--stdin"],
+        input=ir,
+        capture_output=True,
+        text=True,
+    )
+
+
 @pytest.fixture
 def simple_yul_file():
     """Create a simple Yul object in a temp file."""
@@ -126,6 +137,42 @@ def assert_venom_ir(output: str):
     assert "function" in output.lower()
     assert "__global" in output or "mstore" in output
     assert not output.strip().startswith("0x")
+
+
+@pytest.mark.skipif(shutil.which("venom") is None, reason="venom CLI is not available")
+class TestVenomCliCompatibility:
+    """Test that emitted Venom IR can be consumed by Vyper's venom CLI."""
+
+    def test_simple_output_compiles_with_venom(self, simple_yul_file):
+        result = run_yul2venom(str(simple_yul_file))
+        compiled = run_venom(result.stdout)
+
+        assert compiled.returncode == 0, compiled.stderr
+        assert compiled.stdout.strip().startswith("0x")
+
+    def test_byte_builtin_lowers_to_compilable_venom(self):
+        code = """
+object "ByteBuiltin" {
+    code {
+        let word := calldataload(0)
+        mstore(0, byte(1, word))
+        return(0, 32)
+    }
+}
+"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yul", delete=False) as f:
+            f.write(code)
+            f.flush()
+            temp_path = f.name
+
+        try:
+            result = run_yul2venom(temp_path)
+            compiled = run_venom(result.stdout)
+        finally:
+            os.unlink(temp_path)
+
+        assert compiled.returncode == 0, compiled.stderr
+        assert compiled.stdout.strip().startswith("0x")
 
 
 class TestBasicTranslation:

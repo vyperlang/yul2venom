@@ -14,15 +14,6 @@ else
     PYTHON=python3.12
 fi
 
-# Check if solc is installed
-if ! command -v solc &> /dev/null; then
-    echo "Error: solc is not installed"
-    echo "Please install solc: brew install solidity"
-    exit 1
-fi
-
-echo "[OK] solc found: $(solc --version | head -1)"
-
 # Check Python version
 echo "[OK] Python: $($PYTHON --version)"
 
@@ -44,12 +35,12 @@ if [[ -z "$VYPER_REPO" || ! -d "$VYPER_REPO" ]]; then
     VYPER_REPO=""
 fi
 
-# Run the test orchestrator
+# Run the Yul-to-Venom translator tests
 echo ""
 echo "Running validation tests..."
 echo "========================================"
 if [[ -n "$VYPER_REPO" ]]; then
-    PYTHONPATH="$REPO_ROOT:$VYPER_REPO:${PYTHONPATH}" $PYTHON -m test_validation.test_orchestrator "$@"
+    PYTHONPATH="$REPO_ROOT:$VYPER_REPO:${PYTHONPATH}" $PYTHON -m pytest test_solvenom.py "$@"
 else
-    PYTHONPATH="$REPO_ROOT:${PYTHONPATH}" $PYTHON -m test_validation.test_orchestrator "$@"
+    PYTHONPATH="$REPO_ROOT:${PYTHONPATH}" $PYTHON -m pytest test_solvenom.py "$@"
 fi

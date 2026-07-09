@@ -3,6 +3,7 @@
 Main test suite for Yul-to-Venom transpilation validation.
 """
 
+import re
 from textwrap import dedent
 
 import pytest
@@ -84,6 +85,35 @@ class TestYulTranspilation:
         actual_ctx = parse_venom(actual_ir)
 
         assert_ctx_eq(expected_ctx, actual_ctx)
+
+    def test_switch_case_nested_control_flow_continuation(self, yul_transpiler):
+        """Switch arms ending in nested control flow must still jump to switch_end.
+
+        Regression test: the arm's join block (not its entry block) is the
+        current block after compiling the body; it must be terminated with a
+        jump to switch_end, otherwise switch_end is orphaned and everything
+        after the switch is dead-code-eliminated.
+        """
+        switch_yul = """
+        object "Repro" {
+            code {
+                let x := calldataload(0)
+                switch x
+                case 0 { if calldataload(32) { x := 1 } }
+                default { if calldataload(64) { x := 2 } }
+                sstore(0, x)
+                return(0, 0)
+            }
+        }
+        """
+
+        venom_ir = yul_transpiler.compile_yul_to_venom_ir(switch_yul)
+
+        assert "sstore" in venom_ir
+        # Both the case arm and the default arm end in an `if`, so their join
+        # blocks must jump to switch_end (one jmp per arm).
+        jumps_to_end = re.findall(r"jmp @\S*switch_end", venom_ir)
+        assert len(jumps_to_end) == 2, venom_ir
 
     def test_yul_syntax_validation(self, yul_transpiler):
         """Test Yul syntax validation."""

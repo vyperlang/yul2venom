@@ -1134,15 +1134,15 @@ class YulToVenom:
             for val, cb, body in case_bbs:
                 fn.append_basic_block(cb)
                 self._compile_block(body, fn)
-                if not cb.is_terminated:
-                    cb.append_instruction("jmp", end_bb.label)
+                if not (last_bb := fn.get_basic_block()).is_terminated:
+                    last_bb.append_instruction("jmp", end_bb.label)
 
             # Default body
             if stmt.default:
                 fn.append_basic_block(default_bb)
                 self._compile_block(stmt.default, fn)
-                if not default_bb.is_terminated:
-                    default_bb.append_instruction("jmp", end_bb.label)
+                if not (last_bb := fn.get_basic_block()).is_terminated:
+                    last_bb.append_instruction("jmp", end_bb.label)
 
             fn.append_basic_block(end_bb)
             # The end block might be unreachable if all cases terminate

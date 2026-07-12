@@ -63,17 +63,21 @@ class TestYulTranspilation:
               %1, %2 = invoke @foo
               %x = %1
               %y = %2
-              mstore 0, %x
-              mstore 32, %y
-              return 0, 64
+              %3 = 0x1000
+              mstore %3, %x
+              %4 = 0x1020
+              mstore %4, %y
+              %5 = 0x1000
+              return %5, 64
 
           revert:
-              revert 0, 0
+              %6 = 0x1000
+              revert %6, 0
         }
 
         function foo {
           foo:
-              %1 = param
+              %1 = retpc_param
               %a = 1
               %b = 2
               ret %1, %b, %a
@@ -114,6 +118,159 @@ class TestYulTranspilation:
         # blocks must jump to switch_end (one jmp per arm).
         jumps_to_end = re.findall(r"jmp @\S*switch_end", venom_ir)
         assert len(jumps_to_end) == 2, venom_ir
+
+    def test_non_returning_internal_function_compiles_to_bytecode(self, yul_transpiler):
+        """A function ending in an EVM terminator still has a return-PC slot."""
+        yul_source = """
+        object "NonReturningFunction" {
+            code {
+                function finish() {
+                    mstore(0, 1)
+                    return(0, 32)
+                }
+                finish()
+            }
+        }
+        """
+
+        bytecode = yul_transpiler.compile_yul_to_bytecode(yul_source)
+
+        assert bytecode.startswith("0x")
+        assert len(bytecode) > 2
+
+    def test_internal_function_argument_order(self, yul_transpiler, execution_validator):
+        yul_source = """
+        object "ArgumentOrder" {
+            code {
+                datacopy(0, dataoffset("Runtime"), datasize("Runtime"))
+                return(0, datasize("Runtime"))
+            }
+            object "Runtime" {
+                code {
+                    function pack(a, b, c, d) -> result {
+                        result := or(shl(24, a), or(shl(16, b), or(shl(8, c), d)))
+                    }
+                    mstore(0, pack(1, 2, 3, 4))
+                    return(0, 32)
+                }
+            }
+        }
+        """
+
+        bytecode = yul_transpiler.compile_yul_to_bytecode(yul_source)
+        deployed, address, _, _ = execution_validator.deploy_contract(bytecode)
+
+        assert deployed and address is not None
+        success, output, _, _ = execution_validator.execute_call(address, b"")
+        assert success
+        assert int.from_bytes(output, "big") == 0x01020304
+
+    def test_byte_builtin_matches_yul_semantics(
+        self, yul_transpiler, execution_validator
+    ):
+        yul_source = """
+        object "ByteBuiltin" {
+            code {
+                datacopy(0, dataoffset("Runtime"), datasize("Runtime"))
+                return(0, datasize("Runtime"))
+            }
+            object "Runtime" {
+                code {
+                    let word := 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+                    mstore(0, byte(0, word))
+                    mstore(32, byte(31, word))
+                    mstore(64, byte(32, word))
+                    return(0, 96)
+                }
+            }
+        }
+        """
+
+        bytecode = yul_transpiler.compile_yul_to_bytecode(yul_source)
+        deployed, address, _, _ = execution_validator.deploy_contract(bytecode)
+
+        assert deployed and address is not None
+        success, output, _, _ = execution_validator.execute_call(address, b"")
+        assert success
+        assert [int.from_bytes(output[i : i + 32], "big") for i in range(0, 96, 32)] == [
+            0x12,
+            0xEF,
+            0,
+        ]
+
+    def test_stack_spills_do_not_clobber_yul_memory(
+        self, yul_transpiler, execution_validator
+    ):
+        declarations = "\n".join(
+            f"let value{i} := calldataload({i * 32})" for i in range(24)
+        )
+        additions = "\n".join(
+            f"sum := add(sum, value{i})" for i in range(24)
+        )
+        yul_source = f"""
+        object "SpillIsolation" {{
+            code {{
+                datacopy(0, dataoffset("Runtime"), datasize("Runtime"))
+                return(0, datasize("Runtime"))
+            }}
+            object "Runtime" {{
+                code {{
+                    {declarations}
+                    mstore(0, 0xdeadbeef)
+                    let sum := 0
+                    {additions}
+                    mstore(32, sum)
+                    return(0, 64)
+                }}
+            }}
+        }}
+        """
+
+        bytecode = yul_transpiler.compile_yul_to_bytecode(yul_source)
+        deployed, address, _, _ = execution_validator.deploy_contract(bytecode)
+
+        assert deployed and address is not None
+        calldata = b"".join(value.to_bytes(32, "big") for value in range(1, 25))
+        success, output, _, _ = execution_validator.execute_call(address, calldata)
+
+        assert success
+        assert int.from_bytes(output[:32], "big") == 0xDEADBEEF
+        assert int.from_bytes(output[32:], "big") == sum(range(1, 25))
+
+    def test_optimized_abi_decode_uses_rebased_memory(
+        self, yul_transpiler, execution_validator
+    ):
+        yul_source = """
+        object "MemoryDecode" {
+            code {
+                datacopy(0, dataoffset("Runtime"), datasize("Runtime"))
+                return(0, datasize("Runtime"))
+            }
+            object "Runtime" {
+                code {
+                    mstore(0, 42)
+
+                    function abi_decode_tuple_t_uint256_fromMemory(
+                        headStart, dataEnd
+                    ) -> value {
+                        value := mload(headStart)
+                    }
+
+                    let decoded := abi_decode_tuple_t_uint256_fromMemory(0, 32)
+                    mstore(32, decoded)
+                    return(32, 32)
+                }
+            }
+        }
+        """
+
+        bytecode = yul_transpiler.compile_yul_to_bytecode(yul_source)
+        deployed, address, _, _ = execution_validator.deploy_contract(bytecode)
+
+        assert deployed and address is not None
+        success, output, _, _ = execution_validator.execute_call(address, b"")
+        assert success
+        assert int.from_bytes(output, "big") == 42
 
     def test_yul_syntax_validation(self, yul_transpiler):
         """Test Yul syntax validation."""

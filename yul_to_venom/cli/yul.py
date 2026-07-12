@@ -20,7 +20,7 @@ from vyper.venom import generate_assembly_experimental, run_passes_on
 from vyper.venom.basicblock import IRBasicBlock, IRLabel, IRLiteral, IRVariable
 from vyper.venom.check_venom import check_venom_ctx
 from vyper.venom.context import IRContext
-from vyper.venom.function import FmpSignature, IRFunction
+from vyper.venom.function import IRFunction
 from vyper.venom.parser import parse_venom
 from eth_utils import keccak
 
@@ -28,14 +28,6 @@ from eth_utils import keccak
 Standalone entry point into venom compiler. Parses venom input and emits
 bytecode.
 """
-
-
-def _append_return_pc_param(bb: IRBasicBlock) -> IRVariable:
-    """Append the return-PC parameter required by current Venom."""
-
-    return_pc = bb.append_instruction("retpc_param")
-    return_pc.annotation = "return_pc"
-    return return_pc
 
 
 def inject_embedded_bytecode(
@@ -646,6 +638,11 @@ class YulTransformer(Transformer):
         return False
 
 
+from vyper.venom.basicblock import IRBasicBlock, IRLabel, IRLiteral, IRVariable
+from vyper.venom.context import IRContext
+from vyper.venom.function import IRFunction
+
+
 IMMUTABLE_SLOT_SIZE = 32
 
 
@@ -677,67 +674,6 @@ class YulToVenom:
         self.subobject_immutable_labels: dict[str, str] = {}
         self.free_memory_base: int | None = None
         self.immutable_storage_slots: dict[str, IRLiteral] = {}
-
-    @staticmethod
-    def _memory_operand_indices(opcode: str, operand_count: int) -> tuple[int, ...]:
-        """Return Venom operand indices that are interpreted as memory offsets."""
-        if opcode == "mstore":
-            indices = (1,)
-        elif opcode in {"mload", "iload"}:
-            indices = (0,)
-        elif opcode == "mcopy":
-            indices = (1, 2)
-        elif opcode in {"calldatacopy", "codecopy", "dloadbytes", "returndatacopy"}:
-            indices = (2,)
-        elif opcode == "extcodecopy":
-            indices = (2,)
-        elif opcode in {"return", "revert", "sha3"}:
-            indices = (1,)
-        elif opcode == "log":
-            # Log operands are [topic_count, topics..., size, offset].
-            indices = (operand_count - 1,)
-        elif opcode == "call":
-            indices = (1, 3)
-        elif opcode in {"delegatecall", "staticcall"}:
-            indices = (1, 3)
-        elif opcode == "create":
-            indices = (1,)
-        elif opcode == "create2":
-            indices = (2,)
-        else:
-            indices = ()
-
-        return tuple(index for index in indices if 0 <= index < operand_count)
-
-    def _materialize_literal_memory_operands(
-        self, opcode: str, operands: list, bb: IRBasicBlock
-    ) -> list:
-        """Map Yul memory above the spill arena selected by Venom's allocator."""
-        rewritten = list(operands)
-        indices = self._memory_operand_indices(opcode, len(rewritten))
-        if not indices:
-            return rewritten
-
-        # `initial_fmp` is a deferred assembler constant resolved above the
-        # largest static frame and the actual stack-spill high-water mark.
-        # Emit it at each memory operation instead of threading a long-lived
-        # base through the EVM stack, which would itself trigger more spills.
-        # Since initial_fmp is already lowered-form Venom, mark the function
-        # accordingly; no hidden FMP parameter is needed when each use reloads
-        # the same deferred constant.
-        bb.parent._fmp_signature = FmpSignature(has_fmp_param=False, publishes=False)
-        memory_base = bb.append_instruction("initial_fmp")
-        assert memory_base is not None
-
-        for index in indices:
-            operand = rewritten[index]
-            if isinstance(operand, IRLiteral) and operand.value == 0:
-                translated = memory_base
-            else:
-                translated = bb.append_instruction("add", memory_base, operand)
-            assert translated is not None
-            rewritten[index] = translated
-        return rewritten
 
     def _immutable_label_for(self, object_name: str | None = None) -> str:
         """Return the label name used for immutable data of the given object."""
@@ -998,21 +934,13 @@ class YulToVenom:
         revert_label = IRLabel("revert")
         revert_bb = IRBasicBlock(revert_label, fn)
         revert_bb.is_pinned = True  # Make sure this block gets emitted
-        operands = self._materialize_literal_memory_operands(
-            "revert", [IRLiteral(0), IRLiteral(0)], revert_bb
-        )
-        revert_bb.append_instruction("revert", *operands)
+        revert_bb.append_instruction("revert", IRLiteral(0), IRLiteral(0))
         fn.append_basic_block(revert_bb)
 
     def _compile_function(self, fdef: FunctionDef) -> IRFunction:
         # Create IRFunction
         fn = self.ctx.create_function(fdef.name)
         bb = fn.entry
-
-        # Structured metadata consumed by modern Venom calling-convention
-        # validation. Yul functions pass all return values on the stack.
-        fn._has_memory_return_buffer_param = False
-        fn._return_value_count = len(fdef.returns)
 
         self.current_fdef = fdef
 
@@ -1021,7 +949,8 @@ class YulToVenom:
             var = IRVariable(pname)
             bb.append_instruction("param", ret=var)
 
-        self.return_pc = _append_return_pc_param(bb)
+        self.return_pc = bb.append_instruction("param")
+        self.return_pc.annotation = "return_pc"
 
         self.function = fn
 
@@ -1060,7 +989,8 @@ class YulToVenom:
             func_bb.append_instruction("param", ret=var)
         
         # Get return address
-        self.return_pc = _append_return_pc_param(func_bb)
+        self.return_pc = func_bb.append_instruction("param")
+        self.return_pc.annotation = "return_pc"
         
         # Compile function body
         self._compile_block(fdef.body, fn)
@@ -1364,10 +1294,6 @@ class YulToVenom:
 
             # Load the word from calldata or memory
             load_op = get_load_instruction_for_type(type_name, is_memory)
-            if is_memory:
-                [current_offset] = self._materialize_literal_memory_operands(
-                    load_op, [current_offset], bb
-                )
             value = bb.append_instruction(load_op, current_offset)
 
             # Apply masking if required (e.g. address, bytes4)
@@ -1538,29 +1464,13 @@ class YulToVenom:
                 opcode = expr.name
                 if opcode.startswith("log"):
                     topic_count = int(opcode[3:])
-                    operands = [topic_count, *self._flatten_operands(args)]
-                    operands = self._materialize_literal_memory_operands(
-                        "log", operands, bb
+                    return bb.append_instruction(
+                        "log", topic_count, *self._flatten_operands(args)
                     )
-                    return bb.append_instruction("log", *operands)
 
                 if opcode == "keccak256":
                     # vyper calls it sha3 internally
                     opcode = "sha3"
-
-                if opcode == "byte":
-                    if len(compiled_args_forward) != 2:
-                        raise ValueError(
-                            f"byte expects 2 arguments, got {len(compiled_args_forward)}"
-                        )
-
-                    index, value = compiled_args_forward
-                    shift = bb.append_instruction("mul", IRLiteral(8), index)
-                    shift = bb.append_instruction("sub", shift, IRLiteral(248))
-                    shifted = bb.append_instruction("shr", value, shift)
-                    byte_value = bb.append_instruction("and", IRLiteral(0xFF), shifted)
-                    in_range = bb.append_instruction("lt", IRLiteral(32), index)
-                    return bb.append_instruction("mul", byte_value, in_range)
 
                 if opcode == "datacopy":
                     # Yul's datacopy copies from the code section to memory
@@ -1571,9 +1481,7 @@ class YulToVenom:
                     # call this 'reserve' (or reuse alloc)
                     opcode = "assign"
 
-                operands = self._flatten_operands(args)
-                operands = self._materialize_literal_memory_operands(opcode, operands, bb)
-                result = bb.append_instruction(opcode, *operands)
+                result = bb.append_instruction(opcode, *self._flatten_operands(args))
 
                 return result
 

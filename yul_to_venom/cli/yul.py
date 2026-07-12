@@ -17,11 +17,10 @@ from abi_decode_handler import (
 from vyper.compiler.phases import generate_bytecode
 from vyper.compiler.settings import Settings, set_global_settings, VenomOptimizationFlags
 from vyper.venom import generate_assembly_experimental, run_passes_on
-from vyper.venom import basicblock as venom_basicblock
 from vyper.venom.basicblock import IRBasicBlock, IRLabel, IRLiteral, IRVariable
 from vyper.venom.check_venom import check_venom_ctx
 from vyper.venom.context import IRContext
-from vyper.venom.function import IRFunction
+from vyper.venom.function import FmpSignature, IRFunction
 from vyper.venom.parser import parse_venom
 from eth_utils import keccak
 
@@ -32,11 +31,9 @@ bytecode.
 
 
 def _append_return_pc_param(bb: IRBasicBlock) -> IRVariable:
-    """Append a return-PC parameter using the backend's supported spelling."""
+    """Append the return-PC parameter required by current Venom."""
 
-    param_opcodes = getattr(venom_basicblock, "PARAM_INSTRUCTIONS", ())
-    opcode = "retpc_param" if "retpc_param" in param_opcodes else "param"
-    return_pc = bb.append_instruction(opcode)
+    return_pc = bb.append_instruction("retpc_param")
     return_pc.annotation = "return_pc"
     return return_pc
 
@@ -649,18 +646,7 @@ class YulTransformer(Transformer):
         return False
 
 
-from vyper.venom.basicblock import IRBasicBlock, IRLabel, IRLiteral, IRVariable
-from vyper.venom.context import IRContext
-from vyper.venom.function import IRFunction
-
-
 IMMUTABLE_SLOT_SIZE = 32
-# Venom lowers deep stacks by spilling values into EVM memory starting at
-# offset zero. Keep Yul's logical memory in a disjoint physical region so
-# those backend-generated stores cannot clobber user memory. This leaves 128
-# words for spills, comfortably above the largest practical Venom stack frame.
-YUL_MEMORY_BASE = 0x1000
-UINT256_MASK = (1 << 256) - 1
 
 
 class YulToVenom:
@@ -726,15 +712,29 @@ class YulToVenom:
     def _materialize_literal_memory_operands(
         self, opcode: str, operands: list, bb: IRBasicBlock
     ) -> list:
-        """Map Yul memory offsets above Venom's private stack-spill arena."""
+        """Map Yul memory above the spill arena selected by Venom's allocator."""
         rewritten = list(operands)
-        for index in self._memory_operand_indices(opcode, len(rewritten)):
+        indices = self._memory_operand_indices(opcode, len(rewritten))
+        if not indices:
+            return rewritten
+
+        # `initial_fmp` is a deferred assembler constant resolved above the
+        # largest static frame and the actual stack-spill high-water mark.
+        # Emit it at each memory operation instead of threading a long-lived
+        # base through the EVM stack, which would itself trigger more spills.
+        # Since initial_fmp is already lowered-form Venom, mark the function
+        # accordingly; no hidden FMP parameter is needed when each use reloads
+        # the same deferred constant.
+        bb.parent._fmp_signature = FmpSignature(has_fmp_param=False, publishes=False)
+        memory_base = bb.append_instruction("initial_fmp")
+        assert memory_base is not None
+
+        for index in indices:
             operand = rewritten[index]
-            if isinstance(operand, IRLiteral):
-                physical_offset = IRLiteral((operand.value + YUL_MEMORY_BASE) & UINT256_MASK)
-                translated = bb.append_instruction("assign", physical_offset)
+            if isinstance(operand, IRLiteral) and operand.value == 0:
+                translated = memory_base
             else:
-                translated = bb.append_instruction("add", IRLiteral(YUL_MEMORY_BASE), operand)
+                translated = bb.append_instruction("add", memory_base, operand)
             assert translated is not None
             rewritten[index] = translated
         return rewritten

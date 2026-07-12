@@ -58,21 +58,22 @@ class TestYulTranspilation:
         """
 
         expected_ir = """
-        function __global {
+        function __global [fmp_lowered] {
           __global:
               %1, %2 = invoke @foo
               %x = %1
               %y = %2
-              %3 = 0x1000
+              %3 = initial_fmp
               mstore %3, %x
-              %4 = 0x1020
-              mstore %4, %y
-              %5 = 0x1000
-              return %5, 64
+              %4 = initial_fmp
+              %5 = add 32, %4
+              mstore %5, %y
+              %6 = initial_fmp
+              return %6, 64
 
           revert:
-              %6 = 0x1000
-              revert %6, 0
+              %7 = initial_fmp
+              revert %7, 0
         }
 
         function foo {
@@ -237,7 +238,7 @@ class TestYulTranspilation:
         assert int.from_bytes(output[:32], "big") == 0xDEADBEEF
         assert int.from_bytes(output[32:], "big") == sum(range(1, 25))
 
-    def test_optimized_abi_decode_uses_rebased_memory(
+    def test_optimized_abi_decode_uses_allocator_memory(
         self, yul_transpiler, execution_validator
     ):
         yul_source = """
